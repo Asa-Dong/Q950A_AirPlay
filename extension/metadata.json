@@ -1,0 +1,7 @@
+{
+  "uuid": "q950a-airplay-output@local",
+  "name": "Q950A AirPlay Output",
+  "description": "Quick Settings controls for the Q950A AirPlay output service",
+  "shell-version": ["45", "46", "47", "48"],
+  "version": 1
+}

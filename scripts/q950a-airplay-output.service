@@ -1,0 +1,12 @@
+[Unit]
+Description=Q950A AirPlay Output
+After=pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/q950a-airplay-output run --auto-connect=false --set-default
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target
