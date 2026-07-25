@@ -38,16 +38,22 @@ const (
 )
 
 type PTPMaster struct {
-	eventConn   *net.UDPConn
-	generalConn *net.UDPConn
-	peers       []*net.UDPAddr
-	clockID     uint64
-	syncSeq     uint16
-	announceSeq uint16
-	signalSeq   uint16
-	mu          sync.Mutex
-	peerPorts   map[string][10]byte
-	stats       PTPStats
+	eventConn    *net.UDPConn
+	generalConn  *net.UDPConn
+	peers        []*net.UDPAddr
+	clockID      uint64
+	syncSeq      uint16
+	announceSeq  uint16
+	signalSeq    uint16
+	mu           sync.Mutex
+	peerPorts    map[string][10]byte
+	stats        PTPStats
+	syncBuf      [44]byte
+	followBuf    [96]byte
+	announceBuf  [76]byte
+	signalingBuf [106]byte
+	apple01Buf   [26]byte
+	apple05Buf   [36]byte
 }
 
 type PTPStats struct {
@@ -304,10 +310,12 @@ func (m *PTPMaster) sendSyncToAll() {
 	m.syncSeq++
 	seq := m.syncSeq
 
-	sync := make([]byte, ptpHeaderLen+ptpTimestampLen)
+	sync := m.syncBuf[:]
 	header(sync[:ptpHeaderLen], ptpMsgSync, uint16(len(sync)), m.clockID, seq, -3, 0, ptpFlagUnicast|ptpFlagTimescale|ptpFlagTwoStep)
 	zero := zeroTimestamp()
 	copy(sync[ptpHeaderLen:], zero[:])
+
+	follow := m.followBuf[:]
 
 	for _, peer := range m.peers {
 		eventDest := &net.UDPAddr{IP: peer.IP, Port: PTPEventPort}
@@ -316,15 +324,19 @@ func (m *PTPMaster) sendSyncToAll() {
 		if _, err := m.eventConn.WriteToUDP(sync, eventDest); err == nil {
 			atomic.AddUint64(&m.stats.syncSent, 1)
 		}
-		follow := makeFollowUpPacket(m.clockID, seq, syncTime)
-		if _, err := m.generalConn.WriteToUDP(follow, generalDest); err == nil {
+		followPacket := fillFollowUpPacket(follow, m.clockID, seq, syncTime)
+		if _, err := m.generalConn.WriteToUDP(followPacket, generalDest); err == nil {
 			atomic.AddUint64(&m.stats.followUpSent, 1)
 		}
 	}
 }
 
-func makeFollowUpPacket(clockID uint64, seq uint16, syncTime time.Time) []byte {
-	follow := make([]byte, ptpHeaderLen+ptpTimestampLen+32+20)
+func fillFollowUpPacket(follow []byte, clockID uint64, seq uint16, syncTime time.Time) []byte {
+	if len(follow) < 96 {
+		follow = make([]byte, 96)
+	} else {
+		follow = follow[:96]
+	}
 	header(follow[:ptpHeaderLen], ptpMsgFollowUp, uint16(len(follow)), clockID, seq, -3, 2, ptpFlagUnicast|ptpFlagTimescale)
 	correction := uint64(time.Since(syncTime).Nanoseconds())
 	binary.BigEndian.PutUint64(follow[8:16], correction)
@@ -337,9 +349,13 @@ func makeFollowUpPacket(clockID uint64, seq uint16, syncTime time.Time) []byte {
 	return follow
 }
 
+func makeFollowUpPacket(clockID uint64, seq uint16, syncTime time.Time) []byte {
+	return fillFollowUpPacket(nil, clockID, seq, syncTime)
+}
+
 func (m *PTPMaster) sendAnnounceToAll() {
 	m.announceSeq++
-	packet := make([]byte, 76)
+	packet := m.announceBuf[:]
 	header(packet[:ptpHeaderLen], ptpMsgAnnounce, uint16(len(packet)), m.clockID, m.announceSeq, -2, 5, ptpFlagUnicast|ptpFlagTimescale)
 	zero := zeroTimestamp()
 	copy(packet[34:44], zero[:])
@@ -363,9 +379,9 @@ func (m *PTPMaster) sendAnnounceToAll() {
 
 func (m *PTPMaster) sendSignalingToAll() {
 	m.signalSeq++
-	apple01 := appleTLV([]byte{0x00, 0x00, 0x01}, make([]byte, 16))
-	apple05 := appleTLV([]byte{0x00, 0x00, 0x05}, make([]byte, 26))
-	packet := make([]byte, ptpHeaderLen+10+len(apple01)+len(apple05))
+	apple01 := fillAppleTLV(m.apple01Buf[:], []byte{0x00, 0x00, 0x01}, 16)
+	apple05 := fillAppleTLV(m.apple05Buf[:], []byte{0x00, 0x00, 0x05}, 26)
+	packet := m.signalingBuf[:]
 	header(packet[:ptpHeaderLen], ptpMsgSignaling, uint16(len(packet)), m.clockID, m.signalSeq, -128, 5, ptpFlagUnicast|ptpFlagTimescale)
 
 	for _, peer := range m.peers {
@@ -505,12 +521,23 @@ func writePathTraceTLV(dst []byte, clockID uint64) {
 	binary.BigEndian.PutUint64(dst[4:12], clockID)
 }
 
-func appleTLV(subtype []byte, payload []byte) []byte {
-	out := make([]byte, 4+3+3+len(payload))
+func fillAppleTLV(out []byte, subtype []byte, payloadLen int) []byte {
+	totalLen := 4 + 3 + 3 + payloadLen
+	if len(out) < totalLen {
+		out = make([]byte, totalLen)
+	} else {
+		out = out[:totalLen]
+		clear(out)
+	}
 	binary.BigEndian.PutUint16(out[0:2], 0x0003)
-	binary.BigEndian.PutUint16(out[2:4], uint16(6+len(payload)))
+	binary.BigEndian.PutUint16(out[2:4], uint16(6+payloadLen))
 	copy(out[4:7], []byte{0x00, 0x0d, 0x93})
 	copy(out[7:10], subtype)
+	return out
+}
+
+func appleTLV(subtype []byte, payload []byte) []byte {
+	out := fillAppleTLV(nil, subtype, len(payload))
 	copy(out[10:], payload)
 	return out
 }

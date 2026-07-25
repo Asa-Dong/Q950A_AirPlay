@@ -102,13 +102,22 @@ func NewALACEscapeEncoder(sampleRate int, channels int, framesPerPacket int) (*A
 }
 
 func (e *ALACEscapeEncoder) EncodeS16LE(pcm []byte) ([]byte, error) {
+	return e.EncodeS16LEInto(pcm, nil)
+}
+
+func (e *ALACEscapeEncoder) EncodeS16LEInto(pcm []byte, out []byte) ([]byte, error) {
 	expected := e.framesPerPacket * e.channels * 2
 	if len(pcm) != expected {
 		return nil, fmt.Errorf("raop: ALAC PCM packet has %d bytes, want %d", len(pcm), expected)
 	}
 
 	maxBytes := expected + 16
-	writer := newALACBitWriter(make([]byte, maxBytes))
+	if len(out) < maxBytes {
+		out = make([]byte, maxBytes)
+	} else {
+		clear(out[:maxBytes])
+	}
+	writer := &alacBitWriter{buf: out}
 	switch e.channels {
 	case 1:
 		writer.write(0, 3) // single channel element

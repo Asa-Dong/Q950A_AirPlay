@@ -268,6 +268,7 @@ type pcmSender struct {
 	firstMarker bool
 	stats       PCMStreamStats
 	history     *PacketHistory
+	wireBuf     []byte
 }
 
 func newPCMSender(cfg PCMStreamConfig) *pcmSender {
@@ -283,15 +284,15 @@ func newPCMSender(cfg PCMStreamConfig) *pcmSender {
 }
 
 func (s *pcmSender) send(conn *net.UDPConn, dest *net.UDPAddr, payload []byte) error {
-	packet := buildRTPPacket(s.seq, s.timestamp, s.ssrc, s.payloadType, payload, s.first && s.firstMarker)
-	n, err := conn.WriteToUDP(packet, dest)
+	s.wireBuf = buildRTPPacketInto(s.wireBuf, s.seq, s.timestamp, s.ssrc, s.payloadType, payload, s.first && s.firstMarker)
+	n, err := conn.WriteToUDP(s.wireBuf, dest)
 	if err != nil {
 		return err
 	}
-	if n != len(packet) {
-		return fmt.Errorf("raop: short RTP write: %d of %d bytes", n, len(packet))
+	if n != len(s.wireBuf) {
+		return fmt.Errorf("raop: short RTP write: %d of %d bytes", n, len(s.wireBuf))
 	}
-	s.history.Store(packet)
+	s.history.Store(s.wireBuf)
 	s.stats.Packets++
 	s.stats.Frames += uint64(s.step)
 	s.stats.Bytes += uint64(len(payload))
@@ -319,25 +320,34 @@ func (s *SyncSender) maybeSend(rtpTimestamp uint32) error {
 	if _, err := s.conn.WriteToUDP(packet[:], s.dest); err != nil {
 		return err
 	}
-	s.sequence++
-	s.lastSyncRTP = rtpTimestamp
-	s.firstSync = false
 	s.sentSyncPacket = true
+	s.lastSyncRTP = rtpTimestamp
+	s.sequence++
+	s.firstSync = false
 	return nil
 }
 
-func buildRTPPacket(seq uint16, timestamp uint32, ssrc uint32, payloadType uint8, payload []byte, marker bool) []byte {
-	packet := make([]byte, 12+len(payload))
-	packet[0] = 0x80
-	packet[1] = payloadType & 0x7f
-	if marker {
-		packet[1] |= 0x80
+func buildRTPPacketInto(buf []byte, seq uint16, timestamp uint32, ssrc uint32, payloadType uint8, payload []byte, marker bool) []byte {
+	required := 12 + len(payload)
+	if len(buf) < required {
+		buf = make([]byte, required)
+	} else {
+		buf = buf[:required]
 	}
-	binary.BigEndian.PutUint16(packet[2:4], seq)
-	binary.BigEndian.PutUint32(packet[4:8], timestamp)
-	binary.BigEndian.PutUint32(packet[8:12], ssrc)
-	copy(packet[12:], payload)
-	return packet
+	buf[0] = 0x80
+	buf[1] = payloadType & 0x7f
+	if marker {
+		buf[1] |= 0x80
+	}
+	binary.BigEndian.PutUint16(buf[2:4], seq)
+	binary.BigEndian.PutUint32(buf[4:8], timestamp)
+	binary.BigEndian.PutUint32(buf[8:12], ssrc)
+	copy(buf[12:], payload)
+	return buf
+}
+
+func buildRTPPacket(seq uint16, timestamp uint32, ssrc uint32, payloadType uint8, payload []byte, marker bool) []byte {
+	return buildRTPPacketInto(nil, seq, timestamp, ssrc, payloadType, payload, marker)
 }
 
 func buildSyncPacket(seq uint16, rtpTimestamp uint32, ntpTimestamp uint64, first bool) [20]byte {

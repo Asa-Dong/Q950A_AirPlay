@@ -101,6 +101,11 @@ func StreamALACS16LEReader(ctx context.Context, conn *net.UDPConn, dest *net.UDP
 	}
 
 	src := make([]byte, cfg.PacketPayloadBytes())
+	alacBuf := make([]byte, cfg.PacketPayloadBytes()+16)
+	wireBuf := make([]byte, 12+cfg.PacketPayloadBytes()+16+chacha20poly1305.Overhead+8)
+	nonce12Buf := make([]byte, chacha20poly1305.NonceSize)
+	aadBuf := make([]byte, 8)
+
 	seq := cfg.InitialSeq
 	timestamp := cfg.InitialTimestamp
 	first := true
@@ -124,7 +129,7 @@ func StreamALACS16LEReader(ctx context.Context, conn *net.UDPConn, dest *net.UDP
 		packetMax := maxAbsS16LE(src)
 		stats.LastMaxAbs = packetMax
 		stats.MaxAbs = max(stats.MaxAbs, packetMax)
-		payload, err := encoder.EncodeS16LE(src)
+		payload, err := encoder.EncodeS16LEInto(src, alacBuf)
 		if err != nil {
 			return stats, err
 		}
@@ -135,7 +140,7 @@ func StreamALACS16LEReader(ctx context.Context, conn *net.UDPConn, dest *net.UDP
 			firstSync = false
 		}
 
-		wire, err := buildEncryptedRTPPacket(aead, seq, timestamp, cfg.SSRC, cfg.PayloadType, payload, first && cfg.FirstPacketMarker)
+		wire, err := buildEncryptedRTPPacketInto(wireBuf, aead, seq, timestamp, cfg.SSRC, cfg.PayloadType, payload, first && cfg.FirstPacketMarker, nonce12Buf, aadBuf)
 		if err != nil {
 			return stats, err
 		}
@@ -181,6 +186,10 @@ func StreamPCMS16Reader(ctx context.Context, conn *net.UDPConn, dest *net.UDPAdd
 
 	src := make([]byte, cfg.PacketPayloadBytes())
 	payload := make([]byte, cfg.PacketPayloadBytes())
+	wireBuf := make([]byte, 12+cfg.PacketPayloadBytes()+chacha20poly1305.Overhead+8)
+	nonce12Buf := make([]byte, chacha20poly1305.NonceSize)
+	aadBuf := make([]byte, 8)
+
 	seq := cfg.InitialSeq
 	timestamp := cfg.InitialTimestamp
 	first := true
@@ -217,7 +226,7 @@ func StreamPCMS16Reader(ctx context.Context, conn *net.UDPConn, dest *net.UDPAdd
 			firstSync = false
 		}
 
-		wire, err := buildEncryptedRTPPacket(aead, seq, timestamp, cfg.SSRC, cfg.PayloadType, payload, first && cfg.FirstPacketMarker)
+		wire, err := buildEncryptedRTPPacketInto(wireBuf, aead, seq, timestamp, cfg.SSRC, cfg.PayloadType, payload, first && cfg.FirstPacketMarker, nonce12Buf, aadBuf)
 		if err != nil {
 			return stats, err
 		}
@@ -297,6 +306,9 @@ func streamADTSFrames(ctx context.Context, r io.Reader, conn *net.UDPConn, dest 
 	firstSync := true
 	stats := StreamStats{}
 	pacer := newPacketPacer(cfg)
+	nonce12Buf := make([]byte, chacha20poly1305.NonceSize)
+	aadBuf := make([]byte, 8)
+	wireBuf := make([]byte, 12+1024+chacha20poly1305.Overhead+8)
 	for {
 		if err := ctx.Err(); err != nil {
 			return stats, nil
@@ -313,7 +325,7 @@ func streamADTSFrames(ctx context.Context, r io.Reader, conn *net.UDPConn, dest 
 			syncSeq++
 			firstSync = false
 		}
-		wire, err := buildEncryptedRTPPacket(aead, seq, timestamp, cfg.SSRC, cfg.PayloadType, payload, first && cfg.FirstPacketMarker)
+		wire, err := buildEncryptedRTPPacketInto(wireBuf, aead, seq, timestamp, cfg.SSRC, cfg.PayloadType, payload, first && cfg.FirstPacketMarker, nonce12Buf, aadBuf)
 		if err != nil {
 			return stats, err
 		}
@@ -409,6 +421,7 @@ func reportProgress(cfg AudioConfig, stats StreamStats) {
 type packetPacer struct {
 	next   time.Time
 	period time.Duration
+	timer  *time.Timer
 }
 
 func newPacketPacer(cfg AudioConfig) *packetPacer {
@@ -432,12 +445,21 @@ func (p *packetPacer) Wait(ctx context.Context) bool {
 	if delay <= 0 {
 		return ctx.Err() == nil
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
+	if p.timer == nil {
+		p.timer = time.NewTimer(delay)
+	} else {
+		if !p.timer.Stop() {
+			select {
+			case <-p.timer.C:
+			default:
+			}
+		}
+		p.timer.Reset(delay)
+	}
 	select {
 	case <-ctx.Done():
 		return false
-	case <-timer.C:
+	case <-p.timer.C:
 		return true
 	}
 }
@@ -491,36 +513,46 @@ func maybeSendAudioSync(conn *net.UDPConn, dest *net.UDPAddr, cfg AudioConfig, s
 	return true
 }
 
-func buildEncryptedRTPPacket(aead cipherAEAD, seq uint16, timestamp uint32, ssrc uint32, payloadType uint8, payload []byte, marker bool) ([]byte, error) {
-	header := make([]byte, 12)
-	header[0] = 0x80
-	header[1] = payloadType & 0x7f
-	if marker {
-		header[1] |= 0x80
+func buildEncryptedRTPPacketInto(wireBuf []byte, aead cipherAEAD, seq uint16, timestamp uint32, ssrc uint32, payloadType uint8, payload []byte, marker bool, nonce12Buf []byte, aadBuf []byte) ([]byte, error) {
+	required := 12 + len(payload) + chacha20poly1305.Overhead + 8
+	if len(wireBuf) < required {
+		wireBuf = make([]byte, required)
+	} else {
+		wireBuf = wireBuf[:required]
 	}
-	binary.BigEndian.PutUint16(header[2:4], seq)
-	binary.BigEndian.PutUint32(header[4:8], timestamp)
-	binary.BigEndian.PutUint32(header[8:12], ssrc)
 
-	var nonce12 [chacha20poly1305.NonceSize]byte
-	binary.LittleEndian.PutUint16(nonce12[4:6], seq)
-	nonce8 := nonce12[4:12]
+	wireBuf[0] = 0x80
+	wireBuf[1] = payloadType & 0x7f
+	if marker {
+		wireBuf[1] |= 0x80
+	}
+	binary.BigEndian.PutUint16(wireBuf[2:4], seq)
+	binary.BigEndian.PutUint32(wireBuf[4:8], timestamp)
+	binary.BigEndian.PutUint32(wireBuf[8:12], ssrc)
 
-	var aad [8]byte
-	binary.BigEndian.PutUint32(aad[0:4], timestamp)
-	binary.BigEndian.PutUint32(aad[4:8], ssrc)
+	if len(nonce12Buf) < chacha20poly1305.NonceSize {
+		nonce12Buf = make([]byte, chacha20poly1305.NonceSize)
+	} else {
+		clear(nonce12Buf[:chacha20poly1305.NonceSize])
+	}
+	binary.LittleEndian.PutUint16(nonce12Buf[4:6], seq)
 
-	sealed := aead.Seal(nil, nonce12[:], payload, aad[:])
-	tagStart := len(sealed) - chacha20poly1305.Overhead
-	ciphertext := sealed[:tagStart]
-	tag := sealed[tagStart:]
+	if len(aadBuf) < 8 {
+		aadBuf = make([]byte, 8)
+	}
+	binary.BigEndian.PutUint32(aadBuf[0:4], timestamp)
+	binary.BigEndian.PutUint32(aadBuf[4:8], ssrc)
 
-	wire := make([]byte, 0, len(header)+len(ciphertext)+len(tag)+len(nonce8))
-	wire = append(wire, header...)
-	wire = append(wire, ciphertext...)
-	wire = append(wire, tag...)
-	wire = append(wire, nonce8...)
-	return wire, nil
+	_ = aead.Seal(wireBuf[12:12], nonce12Buf[:chacha20poly1305.NonceSize], payload, aadBuf[:8])
+
+	nonceStart := 12 + len(payload) + chacha20poly1305.Overhead
+	copy(wireBuf[nonceStart:], nonce12Buf[4:12])
+
+	return wireBuf, nil
+}
+
+func buildEncryptedRTPPacket(aead cipherAEAD, seq uint16, timestamp uint32, ssrc uint32, payloadType uint8, payload []byte, marker bool) ([]byte, error) {
+	return buildEncryptedRTPPacketInto(nil, aead, seq, timestamp, ssrc, payloadType, payload, marker, nil, nil)
 }
 
 type cipherAEAD interface {

@@ -132,3 +132,23 @@ func TestPacketPacerWaitsForPacketDuration(t *testing.T) {
 		t.Fatalf("Wait() elapsed = %v, want at least 30ms", elapsed)
 	}
 }
+
+func BenchmarkBuildEncryptedRTPPacket(b *testing.B) {
+	key := make([]byte, chacha20poly1305.KeySize)
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 1412)
+	wireBuf := make([]byte, 12+len(payload)+chacha20poly1305.Overhead+8)
+	nonce12Buf := make([]byte, chacha20poly1305.NonceSize)
+	aadBuf := make([]byte, 8)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, _ = buildEncryptedRTPPacketInto(wireBuf, aead, uint16(i), uint32(i*352), uint32(0x12345678), uint8(96), payload, i == 0, nonce12Buf, aadBuf)
+	}
+}
+
