@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	ap2 "q950a-airplay-output/internal/airplay/protocol/airplay2"
@@ -48,6 +49,7 @@ type Session struct {
 	sessionHeader string
 	cfg           ap2.AudioConfig
 	log           *slog.Logger
+	closeOnce     sync.Once
 }
 
 type StreamStats = ap2.StreamStats
@@ -403,30 +405,32 @@ func (s *Session) Close() {
 	if s == nil {
 		return
 	}
-	if s.session != nil {
-		_, _ = s.session.Teardown(s.sessionHeader)
-	}
-	if s.stopIO != nil {
-		s.stopIO()
-	}
-	if s.eventsConn != nil {
-		_ = s.eventsConn.Close()
-	}
-	if s.ptp != nil {
-		s.ptp.Close()
-	}
-	if s.rtpConn != nil {
-		_ = s.rtpConn.Close()
-	}
-	if s.controlConn != nil {
-		_ = s.controlConn.Close()
-	}
-	if s.timingConn != nil {
-		_ = s.timingConn.Close()
-	}
-	if s.session != nil {
-		_ = s.session.Close()
-	}
+	s.closeOnce.Do(func() {
+		if s.session != nil {
+			_, _ = s.session.Teardown(s.sessionHeader)
+		}
+		if s.stopIO != nil {
+			s.stopIO()
+		}
+		if s.eventsConn != nil {
+			_ = s.eventsConn.Close()
+		}
+		if s.ptp != nil {
+			s.ptp.Close()
+		}
+		if s.rtpConn != nil {
+			_ = s.rtpConn.Close()
+		}
+		if s.controlConn != nil {
+			_ = s.controlConn.Close()
+		}
+		if s.timingConn != nil {
+			_ = s.timingConn.Close()
+		}
+		if s.session != nil {
+			_ = s.session.Close()
+		}
+	})
 }
 
 func (s *Session) PTPSnapshot() ap2.PTPStatsSnapshot {

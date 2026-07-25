@@ -12,15 +12,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Client struct {
-	conn    net.Conn
-	r       *textproto.Reader
-	cseq    int
-	timeout time.Duration
-	cipher  ControlCipher
+	conn      net.Conn
+	r         *textproto.Reader
+	cseq      int
+	timeout   time.Duration
+	cipher    ControlCipher
+	mu        sync.Mutex
+	closeOnce sync.Once
+	closeErr  error
 }
 
 type ControlCipher interface {
@@ -61,7 +65,10 @@ func NewClient(conn net.Conn) *Client {
 }
 
 func (c *Client) Close() error {
-	return c.conn.Close()
+	c.closeOnce.Do(func() {
+		c.closeErr = c.conn.Close()
+	})
+	return c.closeErr
 }
 
 func (c *Client) SetControlCipher(cipher ControlCipher) {
@@ -69,6 +76,12 @@ func (c *Client) SetControlCipher(cipher ControlCipher) {
 }
 
 func (c *Client) Do(req Request) (*Response, error) {
+	// RTSP is a request/response stream. Serialize requests so CSeq and the
+	// buffered response reader cannot be interleaved by volume updates and
+	// teardown running concurrently.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if req.Method == "" {
 		return nil, errors.New("rtsp: method is required")
 	}

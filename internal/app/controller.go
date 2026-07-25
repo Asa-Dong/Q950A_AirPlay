@@ -55,11 +55,12 @@ func NewController(cfg Config, logger *slog.Logger) *Controller {
 		},
 		log: logger,
 		status: Status{
-			State:     StateDisconnected,
-			Sink:      cfg.SinkName,
-			VolumePct: cfg.VolumePercent,
-			VolumeDB:  VolumePercentToDB(cfg.VolumePercent),
-			LatencyMS: durationMillis(cfg.RenderDelay),
+			State:        StateDisconnected,
+			Sink:         cfg.SinkName,
+			VolumePct:    cfg.VolumePercent,
+			MaxVolumePct: cfg.MaxVolumePercent,
+			VolumeDB:     VolumePercentToDB(calcEffectiveVolume(cfg.VolumePercent, cfg.MaxVolumePercent)),
+			LatencyMS:    durationMillis(cfg.RenderDelay),
 		},
 	}
 }
@@ -77,8 +78,8 @@ func (c *Controller) start(ctx context.Context) error {
 		return nil
 	}
 	cfg := c.cfg
-	c.status = Status{State: StateConnecting, Sink: cfg.SinkName, VolumePct: cfg.VolumePercent, VolumeDB: VolumePercentToDB(cfg.VolumePercent), LatencyMS: durationMillis(cfg.RenderDelay)}
-	runCtx, cancel := context.WithCancel(context.Background())
+	c.status = Status{State: StateConnecting, Sink: cfg.SinkName, VolumePct: cfg.VolumePercent, MaxVolumePct: cfg.MaxVolumePercent, VolumeDB: VolumePercentToDB(calcEffectiveVolume(cfg.VolumePercent, cfg.MaxVolumePercent)), LatencyMS: durationMillis(cfg.RenderDelay)}
+	runCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
 	c.mu.Unlock()
 
@@ -94,9 +95,12 @@ func (c *Controller) start(ctx context.Context) error {
 	if targetVolume <= 0 {
 		targetVolume = cfg.VolumePercent
 	}
+	if targetVolume <= 0 {
+		targetVolume = DefaultVolumePercent
+	}
 	if cfg.AutoDefault {
 		var err error
-		previousDefaultSink, err = c.audio.DefaultSink(ctx)
+		previousDefaultSink, err = c.audio.PhysicalDefaultSink(ctx)
 		if err != nil {
 			cancel()
 			c.setError(err)
@@ -112,23 +116,22 @@ func (c *Controller) start(ctx context.Context) error {
 	c.mu.Lock()
 	c.sink = sink
 	c.mu.Unlock()
+	cleanupSink := func() {
+		if err := c.audio.UnloadSink(ctx, sink); err != nil {
+			c.log.Warn("could not clean up virtual output after failed start", "sink", sink.Name, "error", err)
+		}
+		c.mu.Lock()
+		if c.sink.ModuleID == sink.ModuleID {
+			c.sink = audio.Sink{}
+		}
+		c.mu.Unlock()
+	}
 	// module-pipe-sink may retain or report a 100% volume while being created.
 	// Apply the chosen volume before making it the default output.
 	c.setInitialSinkVolume(ctx, sink.Name, targetVolume)
-	if cfg.AutoDefault {
-		if err := c.activateDefaultOutput(ctx, sink.Name, previousDefaultSink); err != nil {
-			cancel()
-			c.setError(err)
-			return err
-		}
-		// Setting a default sink causes WirePlumber to restore device state
-		// asynchronously. Reapply after the switch so a stored 100% value does
-		// not replace the volume selected above.
-		c.setInitialSinkVolume(ctx, sink.Name, targetVolume)
-		go c.restoreInitialSinkVolume(runCtx, sink.Name, targetVolume)
-	}
 	volumePercent := targetVolume
-	volumeDB := VolumePercentToDB(volumePercent)
+	effectivePercent := calcEffectiveVolume(volumePercent, cfg.MaxVolumePercent)
+	volumeDB := VolumePercentToDB(effectivePercent)
 
 	device, err := airplay.Resolve(ctx, airplay.DiscoveryOptions{
 		Host:    cfg.Host,
@@ -139,9 +142,7 @@ func (c *Controller) start(ctx context.Context) error {
 	})
 	if err != nil {
 		cancel()
-		if cfg.AutoDefault {
-			_ = c.restoreDefaultOutput(ctx)
-		}
+		cleanupSink()
 		c.setError(err)
 		return err
 	}
@@ -150,8 +151,8 @@ func (c *Controller) start(ctx context.Context) error {
 	sender := airplay.Sender{
 		Device: device,
 		Options: airplay.SenderOptions{
-			SampleRate:      cfg.SampleRate,
-			Channels:        cfg.Channels,
+			SampleRate:      DefaultSampleRate,
+			Channels:        DefaultChannels,
 			FramesPerPacket: cfg.FramesPerPacket,
 			VolumeDB:        volumeDB,
 			SetVolume:       true,
@@ -165,32 +166,52 @@ func (c *Controller) start(ctx context.Context) error {
 	session, err := sender.Setup(ctx)
 	if err != nil {
 		cancel()
-		if cfg.AutoDefault {
-			_ = c.restoreDefaultOutput(ctx)
-		}
+		cleanupSink()
 		c.setError(err)
 		return err
 	}
 
 	capture, err := c.audio.StartMonitorCapture(runCtx, sink, audio.StreamConfig{
-		SampleRate: cfg.SampleRate,
-		Channels:   cfg.Channels,
+		SampleRate: DefaultSampleRate,
+		Channels:   DefaultChannels,
 	})
 	if err != nil {
 		session.Close()
 		cancel()
-		if cfg.AutoDefault {
-			_ = c.restoreDefaultOutput(ctx)
-		}
+		cleanupSink()
 		c.setError(err)
 		return err
 	}
+
+	// Play brief silence into the pipe sink to make it RUNNING.
+	// module-pipe-sink ignores pactl set-sink-volume when SUSPENDED;
+	// the activation stream keeps it RUNNING while we switch the default
+	// so GNOME reads the correct volume instead of 100%.
+	deactivate := c.audio.ActivateAndSetVolume(ctx, sink.Name, targetVolume)
+
+	if cfg.AutoDefault {
+		if err := c.activateDefaultOutput(ctx, sink.Name, previousDefaultSink); err != nil {
+			deactivate()
+			_ = capture.Close()
+			session.Close()
+			cancel()
+			cleanupSink()
+			c.setError(err)
+			return err
+		}
+		// Re-apply after default switch in case WirePlumber overrode it.
+		c.setInitialSinkVolume(ctx, sink.Name, targetVolume)
+	}
+
+	// Stop activation stream; real app streams now keep the sink RUNNING.
+	deactivate()
+	go c.restoreInitialSinkVolume(runCtx, sink.Name, targetVolume)
 
 	c.mu.Lock()
 	c.sink = sink
 	c.capture = capture
 	c.session = session
-	c.status = Status{State: StateStreaming, Target: device.Name, Sink: sink.Name, VolumePct: volumePercent, VolumeDB: volumeDB, LatencyMS: durationMillis(cfg.RenderDelay)}
+	c.status = Status{State: StateStreaming, Target: device.Name, Sink: sink.Name, VolumePct: volumePercent, MaxVolumePct: cfg.MaxVolumePercent, VolumeDB: volumeDB, LatencyMS: durationMillis(cfg.RenderDelay)}
 	c.mu.Unlock()
 
 	go c.trackSystemVolume(runCtx, capture, session, sink.Name, volumePercent)
@@ -248,28 +269,35 @@ func (c *Controller) ScanTargets(ctx context.Context) ([]Target, error) {
 	c.mu.Unlock()
 	services, err := airplay.Scan(ctx, cfg.DiscoveryTime, cfg.DiscoveryMode)
 	if err != nil {
+		c.log.Warn("AirPlay device scan failed", "error", err)
 		return nil, err
 	}
+	c.log.Info("AirPlay device scan completed", "services", len(services))
 	seen := make(map[string]bool)
 	targets := make([]Target, 0, len(services))
 	for _, svc := range services {
-		if svc.Instance == "" {
-			continue
-		}
 		cleanName := airplay.CleanDeviceName(svc.Instance)
+		host := svc.Host
+		if len(svc.Addrs) > 0 {
+			host = svc.Addrs[0].String()
+		}
+		c.log.Info("AirPlay service discovered",
+			"instance", svc.Instance,
+			"name", cleanName,
+			"service", svc.Service,
+			"host", host,
+			"port", svc.Port,
+		)
 		if cleanName == "" {
 			continue
 		}
 		key := strings.ToLower(cleanName)
 		if seen[key] {
+			c.log.Info("AirPlay device omitted as duplicate", "name", cleanName)
 			continue
 		}
 		seen[key] = true
 
-		host := svc.Host
-		if len(svc.Addrs) > 0 {
-			host = svc.Addrs[0].String()
-		}
 		targets = append(targets, Target{
 			Name:    cleanName,
 			Service: svc.Service,
@@ -277,6 +305,7 @@ func (c *Controller) ScanTargets(ctx context.Context) ([]Target, error) {
 			Port:    svc.Port,
 		})
 	}
+	c.log.Info("AirPlay device scan results", "targets", len(targets))
 	return targets, nil
 }
 
@@ -335,17 +364,48 @@ func (c *Controller) Status() Status {
 	return c.status
 }
 
+func (c *Controller) SetMaxVolumePercent(ctx context.Context, percent int) error {
+	percent = clampPercent(percent)
+	c.mu.Lock()
+	c.cfg.MaxVolumePercent = percent
+	c.status.MaxVolumePct = percent
+	systemPercent := c.status.VolumePct
+	session := c.session
+	c.mu.Unlock()
+
+	effectivePercent := calcEffectiveVolume(systemPercent, percent)
+	db := VolumePercentToDB(effectivePercent)
+	c.mu.Lock()
+	c.status.VolumeDB = db
+	c.mu.Unlock()
+
+	if session != nil {
+		if err := session.SetVolume(db); err != nil {
+			return fmt.Errorf("app: set AirPlay receiver max volume limit: %w", err)
+		}
+		c.log.Info("set AirPlay receiver max volume limit", "max_percent", percent, "effective_percent", effectivePercent, "db", db)
+	}
+	return nil
+}
+
 func (c *Controller) SetVolumePercent(ctx context.Context, percent int) error {
 	percent = clampPercent(percent)
-	db := VolumePercentToDB(percent)
 	c.mu.Lock()
 	c.cfg.VolumePercent = percent
+	maxVolPct := c.cfg.MaxVolumePercent
+	if maxVolPct < 0 {
+		maxVolPct = DefaultMaxVolumePercent
+	}
+	effectivePercent := calcEffectiveVolume(percent, maxVolPct)
+	db := VolumePercentToDB(effectivePercent)
+
 	sinkName := c.sink.Name
 	if sinkName == "" {
 		sinkName = c.cfg.SinkName
 	}
 	session := c.session
 	c.status.VolumePct = percent
+	c.status.MaxVolumePct = maxVolPct
 	c.status.VolumeDB = db
 	c.mu.Unlock()
 
@@ -358,7 +418,7 @@ func (c *Controller) SetVolumePercent(ctx context.Context, percent int) error {
 		if err := session.SetVolume(db); err != nil {
 			return fmt.Errorf("app: set AirPlay receiver volume: %w", err)
 		}
-		c.log.Info("set AirPlay receiver volume", "percent", percent, "db", db)
+		c.log.Info("set AirPlay receiver volume", "percent", percent, "effective_percent", effectivePercent, "db", db)
 	}
 	return nil
 }
@@ -367,8 +427,16 @@ func (c *Controller) trackSystemVolume(ctx context.Context, capture *audio.Captu
 	if sinkName == "" {
 		return
 	}
-	db := VolumePercentToDB(lastPercent)
-	c.updateVolumeStatus(capture, session, lastPercent, db)
+	startupVolumeUntil := time.Now().Add(3 * time.Second)
+	c.mu.Lock()
+	maxVolPct := c.cfg.MaxVolumePercent
+	if maxVolPct < 0 {
+		maxVolPct = DefaultMaxVolumePercent
+	}
+	c.mu.Unlock()
+	effectivePercent := calcEffectiveVolume(lastPercent, maxVolPct)
+	db := VolumePercentToDB(effectivePercent)
+	c.updateVolumeStatus(capture, session, lastPercent, maxVolPct, db)
 	ticker := time.NewTicker(volumeStatusInterval)
 	defer ticker.Stop()
 	for {
@@ -379,6 +447,10 @@ func (c *Controller) trackSystemVolume(ctx context.Context, capture *audio.Captu
 		}
 		c.mu.Lock()
 		current := c.capture == capture && c.session == session && c.status.State == StateStreaming
+		maxVolPct = c.cfg.MaxVolumePercent
+		if maxVolPct < 0 {
+			maxVolPct = DefaultMaxVolumePercent
+		}
 		c.mu.Unlock()
 		if !current {
 			return
@@ -388,32 +460,41 @@ func (c *Controller) trackSystemVolume(ctx context.Context, capture *audio.Captu
 			c.log.Debug("could not read system sink volume", "sink", sinkName, "error", err)
 			continue
 		}
+		// WirePlumber may briefly report the synthetic 100% default while the
+		// newly-created sink is being restored. Ignore that startup-only value;
+		// after the grace period a real user change to 100% must be accepted.
+		if percent == 100 && lastPercent != 100 && time.Now().Before(startupVolumeUntil) {
+			continue
+		}
 		if percent == lastPercent {
 			continue
 		}
 		lastPercent = percent
-		db = VolumePercentToDB(percent)
+		effectivePercent = calcEffectiveVolume(percent, maxVolPct)
+		db = VolumePercentToDB(effectivePercent)
 		if session != nil {
 			if err := session.SetVolume(db); err != nil {
-				c.log.Warn("could not set AirPlay receiver volume", "volume_percent", percent, "volume_db", db, "error", err)
+				c.log.Warn("could not set AirPlay receiver volume", "volume_percent", percent, "effective_percent", effectivePercent, "volume_db", db, "error", err)
 			} else {
-				c.log.Info("updated AirPlay receiver volume", "volume_percent", percent, "volume_db", db)
+				c.log.Info("updated AirPlay receiver volume", "percent", percent, "effective_percent", effectivePercent, "db", db)
 			}
 		}
-		c.updateVolumeStatus(capture, session, percent, db)
-		c.log.Debug("tracked system volume", "volume_percent", percent, "volume_db", db)
+		c.updateVolumeStatus(capture, session, percent, maxVolPct, db)
+		c.log.Debug("tracked system volume", "percent", percent, "effective_percent", effectivePercent, "db", db)
 	}
 }
 
-func (c *Controller) updateVolumeStatus(capture *audio.Capture, session *airplay.Session, percent int, db float64) {
+func (c *Controller) updateVolumeStatus(capture *audio.Capture, session *airplay.Session, percent int, maxPercent int, db float64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.capture != capture || c.session != session {
 		return
 	}
 	c.status.VolumePct = clampPercent(percent)
+	c.status.MaxVolumePct = clampPercent(maxPercent)
 	c.status.VolumeDB = db
 	c.cfg.VolumePercent = c.status.VolumePct
+	c.cfg.MaxVolumePercent = c.status.MaxVolumePct
 }
 
 func (c *Controller) setInitialSinkVolume(ctx context.Context, sinkName string, percent int) {
@@ -546,8 +627,13 @@ func (c *Controller) restoreDefaultOutput(ctx context.Context) error {
 	c.mu.Unlock()
 
 	if restoreSink == "" || restoreSink == appSink {
-		c.clearRestoreDefaultSink(restoreSink)
-		return nil
+		phys, err := c.audio.PhysicalDefaultSink(ctx)
+		if err == nil && phys != "" && phys != appSink {
+			restoreSink = phys
+		} else {
+			c.clearRestoreDefaultSink(restoreSink)
+			return nil
+		}
 	}
 	current, err := c.audio.DefaultSink(ctx)
 	if err != nil {
@@ -572,6 +658,16 @@ func (c *Controller) clearRestoreDefaultSink(sinkName string) {
 	if sinkName == "" || c.restoreDefaultSink == sinkName {
 		c.restoreDefaultSink = ""
 	}
+}
+
+func (c *Controller) EnsurePhysicalDefault(ctx context.Context) error {
+	c.mu.Lock()
+	state := c.status.State
+	c.mu.Unlock()
+	if state == StateDisconnected {
+		return c.restoreDefaultOutput(ctx)
+	}
+	return nil
 }
 
 func (c *Controller) updateStreamStatus(capture *audio.Capture, session *airplay.Session, stats airplay.StreamStats) {
@@ -661,12 +757,7 @@ func VolumeDBToPercent(db float64) int {
 // initialVolumePercent avoids treating PipeWire's synthetic 100% reading for
 // module-pipe-sink as the user's requested volume. A real 100% choice is kept.
 func initialVolumePercent(configured, observed int) int {
-	configured = clampPercent(configured)
-	observed = clampPercent(observed)
-	if observed == 100 && configured != 100 {
-		return configured
-	}
-	return observed
+	return audio.InitialVolumePercent(configured, observed)
 }
 
 func durationMillis(d time.Duration) int {
@@ -681,6 +772,16 @@ func clampPercent(percent int) int {
 		return 100
 	}
 	return percent
+}
+
+func calcEffectiveVolume(systemPercent, maxPercent int) int {
+	if maxPercent <= 0 {
+		return 0
+	}
+	if maxPercent >= 100 {
+		return clampPercent(systemPercent)
+	}
+	return clampPercent(int(math.Round(float64(systemPercent) * float64(maxPercent) / 100.0)))
 }
 
 func (c *Controller) setError(err error) {

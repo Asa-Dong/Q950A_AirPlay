@@ -86,6 +86,7 @@ func run(args []string) error {
 		}
 	}()
 	if cfg.AutoDefault {
+		_ = controller.EnsurePhysicalDefault(ctx)
 		go watchDefaultSink(ctx, controller, cfg, logger)
 	}
 
@@ -98,11 +99,18 @@ func watchDefaultSink(ctx context.Context, controller *app.Controller, cfg app.C
 	defer ticker.Stop()
 
 	leftAppSink := false
+	var leftAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+
+		status := controller.Status()
+		if status.State != app.StateStreaming {
+			leftAppSink = false
+			continue
 		}
 
 		defaultSink, err := controller.DefaultSink(ctx)
@@ -111,18 +119,23 @@ func watchDefaultSink(ctx context.Context, controller *app.Controller, cfg app.C
 			continue
 		}
 		if defaultSink != cfg.SinkName {
-			status := controller.Status()
-			if status.State != app.StateStreaming && status.State != app.StateConnecting {
-				leftAppSink = false
-				continue
-			}
 			if !leftAppSink {
+				leftAt = time.Now()
 				logger.Info("system output left AirPlay sink", "default_sink", defaultSink, "sink", cfg.SinkName)
 			}
 			leftAppSink = true
 			continue
 		}
 		if !leftAppSink {
+			continue
+		}
+
+		// Require the default to have been away for at least 3 seconds
+		// to avoid restarting due to WirePlumber's brief default sink
+		// transitions during connection setup.
+		if time.Since(leftAt) < 3*time.Second {
+			logger.Debug("default sink returned quickly, ignoring transient switch")
+			leftAppSink = false
 			continue
 		}
 
@@ -204,10 +217,8 @@ func parseConfig(args []string) (app.Config, bool, error) {
 	fs.StringVar(&cfg.SinkDescription, "sink-description", cfg.SinkDescription, "system-visible output description")
 	fs.BoolVar(&cfg.AutoDefault, "set-default", false, "set the virtual sink as the default output")
 	fs.BoolVar(&cfg.AutoConnect, "auto-connect", cfg.AutoConnect, "connect to the AirPlay receiver immediately on startup")
-	fs.IntVar(&cfg.SampleRate, "sample-rate", cfg.SampleRate, "PCM capture sample rate")
-	fs.IntVar(&cfg.Channels, "channels", cfg.Channels, "PCM capture channel count")
 	fs.IntVar(&cfg.VolumePercent, "volume", cfg.VolumePercent, "initial volume percentage (0-100)")
-	fs.IntVar(&cfg.MaxVolumePercent, "max-volume", cfg.MaxVolumePercent, "maximum volume limit percentage (0-100)")
+	fs.IntVar(&cfg.MaxVolumePercent, "max-volume", cfg.MaxVolumePercent, "maximum AirPlay receiver volume percentage (0-100)")
 	fs.BoolVar(&cfg.AuthSetup, "auth-setup", cfg.AuthSetup, "send /auth-setup before transient pair setup")
 	fs.DurationVar(&cfg.RenderDelay, "render-delay", cfg.RenderDelay, "AirPlay RTP render delay")
 	fs.DurationVar(&cfg.SinkLatency, "sink-latency", cfg.SinkLatency, "system-visible virtual sink latency")

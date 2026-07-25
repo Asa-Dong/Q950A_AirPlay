@@ -363,6 +363,12 @@ func (s *browseState) services() []Service {
 	out := make([]Service, 0, len(s.instances))
 	for _, builder := range s.instances {
 		svc := builder.data
+		// A multicast DNS response often includes additional records for other
+		// services on the same host. Only return records for service types this
+		// browser explicitly queried.
+		if _, ok := s.serviceTypes[canonicalName(svc.Service)]; !ok {
+			continue
+		}
 		if svc.Host != "" {
 			svc.Addrs = append([]net.IP(nil), s.hostAddrs[canonicalName(svc.Host)]...)
 		}

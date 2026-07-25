@@ -60,11 +60,59 @@ gnome-extensions
 - “输出源”：选择扫描到的 AirPlay 目标。
 - “延迟”：调整 AirPlay RTP 渲染延迟，默认 2000 ms。
 
-音量策略：
+## 声音链路与架构设计
 
-- 系统音量控制虚拟输出 `airplay_q950a`；
-- 默认音量是 20%；
-- AirPlay 接收端音量固定为 0 dB，避免系统音量和音箱音量双重衰减。
+### 1. 声音数据流架构图
+
+```mermaid
+graph TD
+    subgraph Linux_Audio ["1. Linux 音频采集层"]
+        App["桌面应用 App"] -->|"混音音频流"| AudioServer["PipeWire / PulseAudio"]
+        AudioServer -->|"pactl 加载模块"| PipeSink["airplay_q950a 虚拟输出 (module-pipe-sink)"]
+        PipeSink -->|"写入 S16LE 44.1kHz Stereo PCM"| FIFO["/tmp/airplay_q950a.pcm FIFO 管道"]
+    end
+
+    subgraph Go_Service ["2. Go 服务处理与编码层"]
+        FIFO -->|"fifoReader 非阻塞读取"| Capture["Audio Capture 模块"]
+        Capture -->|"PCM 帧分包 352 samples/pkt"| Encoder["ALACEscapeEncoder (ALAC 逃逸编码)"]
+        Encoder -->|"ChaCha20-Poly1305 加密"| Encryptor["RTP 数据包封装"]
+        PTP["PTP Master / NTP 时钟"] -->|"发送时间同步包"| Encryptor
+    end
+
+    subgraph Network_Output ["3. 网络传输与接收层"]
+        Encryptor -->|"UDP RTP 数据包 / 7.98ms 发包步长"| Network(("局域网 UDP"))
+        Network -->|"加密音频帧 + PTP 同步"| Soundbar["Samsung Q950A / AirPlay 接收端"]
+    end
+```
+
+### 2. 链路各环节拆解说明
+
+1. **音频采集层 (Capture)**
+   - **虚拟 Sink 创建**：Go 服务通过 `pactl load-module module-pipe-sink` 在 PipeWire/PulseAudio 中创建独立的 capture-only 虚拟输出节点（`airplay_q950a`），声音不会重复路由到本机物理扬声器。
+   - **PCM 管道写入**：系统混音后的 PCM 数据（固定 44.1 kHz、16-bit、双声道）被持续写入 FIFO 命名管道文件 `/tmp/airplay_q950a.pcm`。
+   - **降级捕获**：若 FIFO 不可用，系统会自动降级调用 `parec` 或 `pw-cat` 从 `airplay_q950a.monitor` 节点实时录制。
+
+2. **处理与编码层 (Processing & Encoding)**
+   - **FIFO 智能读取**：`fifoReader` 以非阻塞模式读取管道。当系统静音时自动补充静音 Buffer 配合发包控速器（`packetPacer`）维持 RTSP 流时序。
+   - **ALAC 逃逸编码**：使用 `ALACEscapeEncoder` 将原始 PCM 封装为无损 ALAC 逃逸帧（Uncompressed ALAC Frame），避开复杂的 CPU 压缩运算，显著降低推流延迟。
+   - **AirPlay 2 安全加密**：使用 RTSP 握手阶段生成的共享密钥 `SHK` 进行 `ChaCha20-Poly1305` 实时加密，并附加 12 字节标准 RTP 头部。
+   - **时间精准同步**：内置 PTP (IEEE 1588) Master 与 NTP 时间服务，通过 UDP 端口定期发送 Audio Sync 包，精确控制音速与 2000ms（可调）渲染延迟。
+
+3. **音量控制链路 (Volume Control)**
+
+```mermaid
+graph LR
+    User["用户调节系统音量"] -->|"pactl set-sink-volume"| SinkVol["airplay_q950a Sink 音量"]
+    SinkVol -->|"trackSystemVolume 捕捉"| Limit["MaxVolumePercent 压限计算"]
+    Limit -->|"有效音量 = 系统音量 × MaxVol / 100"| DB["换算为 AirPlay dB 值"]
+    DB -->|"RTSP SET_PARAMETER volume"| Receiver["Q950A 音箱硬件音量"]
+```
+
+
+   - **系统音量联动**：捕捉系统主音量变化，将其自动映射到 AirPlay 接收端。
+   - **保护压限计算**：接收端实际音量为 `系统音量 × MaxVolumePercent / 100`（`MaxVolumePercent` 默认 50% 保护音箱不被误调爆音）。
+   - **dB 分贝换算**：将换算后的有效音量百分比转换为分贝（dB）格式（如 0% -> -144dB, 100% -> 0dB），通过 RTSP 协议实时下发。
+
 
 ## 服务管理
 

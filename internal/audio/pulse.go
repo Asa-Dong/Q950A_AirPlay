@@ -73,11 +73,16 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 	if description == "" {
 		description = name
 	}
+	// Earlier versions used pw-loopback here. Its playback side is
+	// automatically linked to the default physical output, which mirrors this
+	// sink to the computer speakers as well as to the AirPlay capture.  Stop a
+	// leftover instance during upgrade before creating the capture-only sink.
+	killExistingLoopback(name)
 
 	volumePercent := b.defaultVolumePercent()
 	if moduleID, moduleName, _, ok := b.appSinkModule(ctx, name); ok {
 		if percent, err := b.SinkVolumePercent(ctx, name); err == nil && percent > 0 && percent <= 100 {
-			volumePercent = percent
+			volumePercent = InitialVolumePercent(b.defaultVolumePercent(), percent)
 		}
 		b.logger().Info("recreating app-owned virtual output as pipe sink", "sink", name, "module", moduleID, "type", moduleName)
 		if err := b.unloadModule(ctx, moduleID); err != nil {
@@ -85,35 +90,8 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 		}
 	}
 
-	// Try creating native PipeWire loopback sink if pw-loopback exists.
-	// pw-loopback creates a native Audio/Sink with full working software volume control in PipeWire and GNOME Shell!
-	if pwLoopbackPath, err := exec.LookPath("pw-loopback"); err == nil {
-		b.logger().Info("creating native PipeWire loopback sink", "sink", name, "description", description)
-		killExistingLoopback(name)
-
-		args := []string{
-			"--name", name,
-			"-m", "[ FL FR ]",
-			"--capture-props", fmt.Sprintf("media.class=Audio/Sink node.name=%s node.description=%q", name, description),
-			"--playback-props", fmt.Sprintf("node.name=%s_playback target.object=\"\"", name),
-		}
-		cmd := exec.Command(pwLoopbackPath, args...)
-		if err := cmd.Start(); err == nil {
-			sink := Sink{
-				Name:        name,
-				MonitorName: name + ".monitor",
-				ModuleID:    "",
-				PipePath:    "",
-				Created:     true,
-			}
-			if err := b.prepareSink(ctx, sink, volumePercent); err == nil {
-				return sink, nil
-			}
-			_ = cmd.Process.Kill()
-		}
-	}
-
-	// Fallback to module-pipe-sink
+	// module-pipe-sink writes directly to our capture FIFO.  In particular, it
+	// has no playback node that PipeWire can route to the physical speakers.
 	pipePath := pipePathForSink(name)
 	if err := recreateFIFO(pipePath); err != nil {
 		return Sink{}, err
@@ -122,10 +100,12 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 	cfg := StreamConfig{SampleRate: 44100, Channels: 2, Latency: b.SinkLatency}
 	out, err := b.runOutput(ctx, "pactl", pipeSinkArgs(name, description, pipePath, cfg)...)
 	if err != nil {
+		_ = os.Remove(pipePath)
 		return Sink{}, err
 	}
 	moduleID := strings.TrimSpace(string(out))
 	if moduleID == "" {
+		_ = os.Remove(pipePath)
 		return Sink{}, fmt.Errorf("audio: pactl load-module returned empty module id")
 	}
 
@@ -137,6 +117,8 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 		Created:     true,
 	}
 	if err := b.prepareSink(ctx, sink, volumePercent); err != nil {
+		_ = b.unloadModule(ctx, moduleID)
+		_ = os.Remove(pipePath)
 		return Sink{}, err
 	}
 	return sink, nil
@@ -196,6 +178,35 @@ func (b PulseBackend) DefaultSink(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("audio: default sink not found")
 }
 
+func (b PulseBackend) PhysicalDefaultSink(ctx context.Context) (string, error) {
+	current, err := b.DefaultSink(ctx)
+	if err != nil {
+		return "", err
+	}
+	appSink := b.SinkName
+	if appSink == "" {
+		appSink = "airplay_q950a"
+	}
+	if current != "" && current != appSink {
+		return current, nil
+	}
+	out, err := b.runOutput(ctx, "pactl", "list", "short", "sinks")
+	if err != nil {
+		return "", err
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 2 {
+			name := fields[1]
+			if name != appSink && !strings.Contains(name, "airplay") {
+				return name, nil
+			}
+		}
+	}
+	return "", nil
+}
+
 func (b PulseBackend) SinkVolumePercent(ctx context.Context, sinkName string) (int, error) {
 	if sinkName == "" {
 		return 0, fmt.Errorf("audio: sink name is required")
@@ -218,6 +229,68 @@ func (b PulseBackend) SetSinkVolumePercent(ctx context.Context, sinkName string,
 	percent = clampVolumePercent(percent)
 	_, err := b.runOutput(ctx, "pactl", "set-sink-volume", sinkName, strconv.Itoa(percent)+"%")
 	return err
+}
+
+// ActivateAndSetVolume plays silence into a pipe sink to transition it from
+// SUSPENDED to RUNNING, which allows pactl set-sink-volume to take effect.
+// It returns a cleanup function that MUST be called to stop the activation
+// stream. The caller should switch the default sink while the activation is
+// still active, then call the returned function to clean up.
+func (b PulseBackend) ActivateAndSetVolume(ctx context.Context, sinkName string, percent int) func() {
+	percent = clampVolumePercent(percent)
+	noop := func() {}
+
+	pacatPath, err := exec.LookPath("pacat")
+	if err != nil {
+		_ = b.SetSinkVolumePercent(ctx, sinkName, percent)
+		return noop
+	}
+
+	// Use a long timeout; the caller controls actual lifetime via the cleanup func.
+	activateCtx, cancel := context.WithCancel(ctx)
+
+	cmd := exec.CommandContext(activateCtx, pacatPath, "--playback",
+		"--device="+sinkName, "--format=s16le", "--rate=44100", "--channels=2")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		_ = b.SetSinkVolumePercent(ctx, sinkName, percent)
+		return noop
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		_ = b.SetSinkVolumePercent(ctx, sinkName, percent)
+		return noop
+	}
+
+	// Feed silence in background goroutine.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 17640) // 0.1s of stereo s16le 44100Hz
+		for {
+			if _, err := stdin.Write(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Wait for the sink to become RUNNING.
+	time.Sleep(150 * time.Millisecond)
+
+	// Set volume – should work now that the sink is RUNNING.
+	if err := b.SetSinkVolumePercent(ctx, sinkName, percent); err != nil {
+		b.logger().Warn("could not set sink volume during activation", "sink", sinkName, "error", err)
+	} else {
+		b.logger().Info("set sink volume via activation", "sink", sinkName, "percent", percent)
+	}
+
+	return func() {
+		cancel()
+		_ = stdin.Close()
+		<-done
+		_ = cmd.Wait()
+	}
 }
 
 func fifoExists(path string) bool {
@@ -374,7 +447,9 @@ func (r *fifoReader) Read(p []byte) (int, error) {
 		}
 		if err == nil || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, io.EOF) {
 			clear(p)
-			time.Sleep(r.durationForBytes(len(p)))
+			// RTP pacing is the single clock for the live stream. Returning a
+			// silence frame here keeps the FIFO non-blocking without adding a
+			// second delay when the sink has no input.
 			return len(p), nil
 		}
 		return 0, err
@@ -393,18 +468,6 @@ func (r *fifoReader) Close() error {
 		}
 	})
 	return r.closeErr
-}
-
-func (r *fifoReader) durationForBytes(n int) time.Duration {
-	bytesPerFrame := r.cfg.Channels * 2
-	if n <= 0 || bytesPerFrame <= 0 || r.cfg.SampleRate <= 0 {
-		return 5 * time.Millisecond
-	}
-	frames := n / bytesPerFrame
-	if frames <= 0 {
-		return 5 * time.Millisecond
-	}
-	return time.Duration(int64(time.Second) * int64(frames) / int64(r.cfg.SampleRate))
 }
 
 func (b PulseBackend) sinkExists(ctx context.Context, name string) (bool, error) {
@@ -479,6 +542,17 @@ func clampVolumePercent(percent int) int {
 		return 100
 	}
 	return percent
+}
+
+// InitialVolumePercent avoids treating PipeWire's synthetic 100% reading for
+// module-pipe-sink as the user's requested volume. A real 100% choice is kept.
+func InitialVolumePercent(configured, observed int) int {
+	configured = clampVolumePercent(configured)
+	observed = clampVolumePercent(observed)
+	if observed == 100 && configured != 100 {
+		return configured
+	}
+	return observed
 }
 
 func (b PulseBackend) appSinkModule(ctx context.Context, sinkName string) (string, string, string, bool) {
