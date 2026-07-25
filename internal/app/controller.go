@@ -49,7 +49,7 @@ func NewController(cfg Config, logger *slog.Logger) *Controller {
 		audio: audio.PulseBackend{
 			SinkName:             cfg.SinkName,
 			SinkDescription:      cfg.SinkDescription,
-			SinkLatency:          cfg.SinkLatency,
+			SinkLatency:          cfg.SinkLatency + cfg.RenderDelay,
 			DefaultVolumePercent: cfg.VolumePercent,
 			Log:                  logger,
 		},
@@ -83,10 +83,11 @@ func (c *Controller) start(ctx context.Context) error {
 	c.cancel = cancel
 	c.mu.Unlock()
 
-	c.log.Info("ensuring virtual output", "sink", cfg.SinkName, "description", cfg.SinkDescription, "latency", cfg.SinkLatency)
+	totalLatency := cfg.SinkLatency + cfg.RenderDelay
+	c.log.Info("ensuring virtual output", "sink", cfg.SinkName, "description", cfg.SinkDescription, "sink_latency", cfg.SinkLatency, "render_delay", cfg.RenderDelay, "total_latency", totalLatency)
 	c.audio.SinkName = cfg.SinkName
 	c.audio.SinkDescription = cfg.SinkDescription
-	c.audio.SinkLatency = cfg.SinkLatency
+	c.audio.SinkLatency = totalLatency
 	c.audio.DefaultVolumePercent = cfg.VolumePercent
 	previousDefaultSink := ""
 	c.mu.Lock()

@@ -9,10 +9,10 @@ const (
 	DefaultSampleRate       = 44100
 	DefaultChannels         = 2
 	DefaultFramesPerPacket  = 352
-	DefaultVolumePercent    = 20
+	DefaultVolumePercent    = 40
 	DefaultMaxVolumePercent = 50
-	DefaultRenderDelay      = 2 * time.Second
-	DefaultSinkLatency      = 1 * time.Second
+	DefaultRenderDelay      = 1 * time.Second
+	DefaultSinkLatency      = 200 * time.Millisecond
 )
 
 type Config struct {

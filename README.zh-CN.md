@@ -58,7 +58,7 @@ gnome-extensions
 - 点击“断开”：停止推流，并恢复到连接前的系统输出。
 - “搜索”：扫描可用 AirPlay 目标。
 - “输出源”：选择扫描到的 AirPlay 目标。
-- “延迟”：调整 AirPlay RTP 渲染延迟，默认 2000 ms。
+- “延迟”：调整 AirPlay RTP 渲染延迟，默认 1000 ms。
 
 ## 声音链路与架构设计
 
@@ -96,7 +96,7 @@ graph TD
    - **FIFO 智能读取**：`fifoReader` 以非阻塞模式读取管道。当系统静音时自动补充静音 Buffer 配合发包控速器（`packetPacer`）维持 RTSP 流时序。
    - **ALAC 逃逸编码**：使用 `ALACEscapeEncoder` 将原始 PCM 封装为无损 ALAC 逃逸帧（Uncompressed ALAC Frame），避开复杂的 CPU 压缩运算，显著降低推流延迟。
    - **AirPlay 2 安全加密**：使用 RTSP 握手阶段生成的共享密钥 `SHK` 进行 `ChaCha20-Poly1305` 实时加密，并附加 12 字节标准 RTP 头部。
-   - **时间精准同步**：内置 PTP (IEEE 1588) Master 与 NTP 时间服务，通过 UDP 端口定期发送 Audio Sync 包，精确控制音速与 2000ms（可调）渲染延迟。
+   - **时间精准同步**：内置 PTP (IEEE 1588) Master 与 NTP 时间服务，通过 UDP 端口定期发送 Audio Sync 包，精确控制音速与 1000ms（可调）渲染延迟。
 
 3. **音量控制链路 (Volume Control)**
 
