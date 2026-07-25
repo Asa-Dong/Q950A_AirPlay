@@ -105,13 +105,28 @@ func (a api) SetRenderDelayMS(ms int32) (string, *dbus.Error) {
 	return a.Status()
 }
 
+func (a api) SetVolumePercent(percent int32) (string, *dbus.Error) {
+	if err := a.app.SetVolumePercent(context.Background(), int(percent)); err != nil {
+		return "", dbus.MakeFailedError(err)
+	}
+	return a.Status()
+}
+
+func (a api) SetMaxVolumePercent(percent int32) (string, *dbus.Error) {
+	if err := a.app.SetMaxVolumePercent(context.Background(), int(percent)); err != nil {
+		return "", dbus.MakeFailedError(err)
+	}
+	return a.Status()
+}
+
 func (a api) Status() (string, *dbus.Error) {
 	st := a.app.Status()
-	return fmt.Sprintf("state=%s target=%s sink=%s volume_percent=%d volume_db=%.2f latency_ms=%d packets=%d frames=%d bytes=%d max_abs=%d last_max_abs=%d error=%s",
+	return fmt.Sprintf("state=%s target=%s sink=%s volume_percent=%d max_volume_percent=%d volume_db=%.2f latency_ms=%d packets=%d frames=%d bytes=%d max_abs=%d last_max_abs=%d error=%s",
 		st.State,
 		st.Target,
 		st.Sink,
 		st.VolumePct,
+		st.MaxVolumePct,
 		st.VolumeDB,
 		st.LatencyMS,
 		st.Packets,

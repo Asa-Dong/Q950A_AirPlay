@@ -76,7 +76,7 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 
 	volumePercent := b.defaultVolumePercent()
 	if moduleID, moduleName, _, ok := b.appSinkModule(ctx, name); ok {
-		if percent, err := b.SinkVolumePercent(ctx, name); err == nil {
+		if percent, err := b.SinkVolumePercent(ctx, name); err == nil && percent > 0 && percent <= 100 {
 			volumePercent = percent
 		}
 		b.logger().Info("recreating app-owned virtual output as pipe sink", "sink", name, "module", moduleID, "type", moduleName)
@@ -85,6 +85,35 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 		}
 	}
 
+	// Try creating native PipeWire loopback sink if pw-loopback exists.
+	// pw-loopback creates a native Audio/Sink with full working software volume control in PipeWire and GNOME Shell!
+	if pwLoopbackPath, err := exec.LookPath("pw-loopback"); err == nil {
+		b.logger().Info("creating native PipeWire loopback sink", "sink", name, "description", description)
+		killExistingLoopback(name)
+
+		args := []string{
+			"--name", name,
+			"-m", "[ FL FR ]",
+			"--capture-props", fmt.Sprintf("media.class=Audio/Sink node.name=%s node.description=%q", name, description),
+			"--playback-props", fmt.Sprintf("node.name=%s_playback target.object=\"\"", name),
+		}
+		cmd := exec.Command(pwLoopbackPath, args...)
+		if err := cmd.Start(); err == nil {
+			sink := Sink{
+				Name:        name,
+				MonitorName: name + ".monitor",
+				ModuleID:    "",
+				PipePath:    "",
+				Created:     true,
+			}
+			if err := b.prepareSink(ctx, sink, volumePercent); err == nil {
+				return sink, nil
+			}
+			_ = cmd.Process.Kill()
+		}
+	}
+
+	// Fallback to module-pipe-sink
 	pipePath := pipePathForSink(name)
 	if err := recreateFIFO(pipePath); err != nil {
 		return Sink{}, err
@@ -113,7 +142,21 @@ func (b PulseBackend) EnsureSink(ctx context.Context) (Sink, error) {
 	return sink, nil
 }
 
+func killExistingLoopback(name string) {
+	out, err := exec.Command("pgrep", "-f", "pw-loopback.*"+name).Output()
+	if err != nil || len(out) == 0 {
+		return
+	}
+	pids := strings.Fields(string(out))
+	for _, pidStr := range pids {
+		if pid, err := strconv.Atoi(pidStr); err == nil && pid != os.Getpid() {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+		}
+	}
+}
+
 func (b PulseBackend) UnloadSink(ctx context.Context, sink Sink) error {
+	killExistingLoopback(sink.Name)
 	if sink.Created && sink.ModuleID != "" {
 		if err := b.unloadModule(ctx, sink.ModuleID); err != nil {
 			return err
@@ -177,25 +220,71 @@ func (b PulseBackend) SetSinkVolumePercent(ctx context.Context, sinkName string,
 	return err
 }
 
-func (b PulseBackend) StartMonitorCapture(ctx context.Context, sink Sink, cfg StreamConfig) (*Capture, error) {
-	if sink.PipePath == "" {
-		return nil, fmt.Errorf("audio: pipe sink path is required")
+func fifoExists(path string) bool {
+	if path == "" {
+		return false
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeNamedPipe != 0
+}
+
+func (b PulseBackend) StartMonitorCapture(ctx context.Context, sink Sink, cfg StreamConfig) (*Capture, error) {
 	if cfg.SampleRate == 0 {
 		cfg.SampleRate = 44100
 	}
 	if cfg.Channels == 0 {
 		cfg.Channels = 2
 	}
-	reader, err := openFIFOForRead(ctx, sink.PipePath, cfg)
-	if err != nil {
-		return nil, err
+	if sink.PipePath != "" && fifoExists(sink.PipePath) {
+		reader, err := openFIFOForRead(ctx, sink.PipePath, cfg)
+		if err != nil {
+			return nil, err
+		}
+		b.logger().Info("started pipe sink capture", "sink", sink.Name, "pipe", sink.PipePath, "rate", cfg.SampleRate, "channels", cfg.Channels)
+		return &Capture{
+			Reader: reader,
+			wait: func() error {
+				return nil
+			},
+		}, nil
 	}
-	b.logger().Info("started pipe sink capture", "sink", sink.Name, "pipe", sink.PipePath, "rate", cfg.SampleRate, "channels", cfg.Channels)
+
+	monitorName := sink.MonitorName
+	if monitorName == "" {
+		monitorName = sink.Name + ".monitor"
+	}
+
+	parecPath, err := exec.LookPath("parec")
+	if err != nil {
+		parecPath, err = exec.LookPath("pw-cat")
+		if err != nil {
+			return nil, fmt.Errorf("audio: neither parec nor pw-cat found for monitor capture: %w", err)
+		}
+	}
+
+	var cmd *exec.Cmd
+	if strings.HasSuffix(parecPath, "pw-cat") {
+		cmd = exec.CommandContext(ctx, parecPath, "--record", "--target="+monitorName, "--format=s16", "--rate="+strconv.Itoa(cfg.SampleRate), "--channels="+strconv.Itoa(cfg.Channels))
+	} else {
+		cmd = exec.CommandContext(ctx, parecPath, "-d", monitorName, "--format=s16le", "--rate="+strconv.Itoa(cfg.SampleRate), "--channels="+strconv.Itoa(cfg.Channels))
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("audio: stdout pipe for parec: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("audio: start parec monitor capture: %w", err)
+	}
+
+	b.logger().Info("started parec monitor capture", "sink", sink.Name, "monitor", monitorName, "rate", cfg.SampleRate, "channels", cfg.Channels)
 	return &Capture{
-		Reader: reader,
+		Reader: stdout,
 		wait: func() error {
-			return nil
+			return cmd.Wait()
 		},
 	}, nil
 }

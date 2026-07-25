@@ -63,3 +63,63 @@ func TestClampPercent(t *testing.T) {
 		}
 	}
 }
+
+func TestVolumePercentToDB(t *testing.T) {
+	tests := []struct {
+		percent int
+		wantDB  float64
+	}{
+		{percent: -10, wantDB: -144.0},
+		{percent: 0, wantDB: -144.0},
+		{percent: 100, wantDB: 0.0},
+		{percent: 120, wantDB: 0.0},
+	}
+	for _, tt := range tests {
+		got := VolumePercentToDB(tt.percent)
+		if got != tt.wantDB {
+			t.Fatalf("VolumePercentToDB(%d) = %v, want %v", tt.percent, got, tt.wantDB)
+		}
+	}
+	// Check 50% system volume gives ~ -6.19 dB (which maps to 50% soundbar display volume)
+	got50 := VolumePercentToDB(50)
+	if got50 < -6.25 || got50 > -6.10 {
+		t.Fatalf("VolumePercentToDB(50) = %v, want ~ -6.19", got50)
+	}
+}
+
+func TestVolumeDBToPercent(t *testing.T) {
+	tests := []struct {
+		db          float64
+		wantPercent int
+	}{
+		{db: -144.0, wantPercent: 0},
+		{db: -30.0, wantPercent: 0},
+		{db: 0.0, wantPercent: 100},
+		{db: -6.18898, wantPercent: 50},
+		{db: -12.4559, wantPercent: 20},
+	}
+	for _, tt := range tests {
+		got := VolumeDBToPercent(tt.db)
+		if got != tt.wantPercent {
+			t.Fatalf("VolumeDBToPercent(%v) = %d, want %d", tt.db, got, tt.wantPercent)
+		}
+	}
+}
+
+func TestInitialVolumePercent(t *testing.T) {
+	tests := []struct {
+		configured int
+		observed   int
+		want       int
+	}{
+		{configured: 20, observed: 100, want: 20},
+		{configured: 100, observed: 100, want: 100},
+		{configured: 20, observed: 65, want: 65},
+		{configured: 20, observed: 0, want: 0},
+	}
+	for _, tt := range tests {
+		if got := initialVolumePercent(tt.configured, tt.observed); got != tt.want {
+			t.Fatalf("initialVolumePercent(%d, %d) = %d, want %d", tt.configured, tt.observed, got, tt.want)
+		}
+	}
+}

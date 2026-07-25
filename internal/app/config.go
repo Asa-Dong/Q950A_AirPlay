@@ -10,6 +10,7 @@ const (
 	DefaultChannels        = 2
 	DefaultFramesPerPacket = 352
 	DefaultVolumePercent   = 20
+	DefaultMaxVolumePercent = 50
 	DefaultRenderDelay     = 2 * time.Second
 	DefaultSinkLatency     = 1 * time.Second
 )
@@ -26,6 +27,7 @@ type Config struct {
 	Channels        int
 	FramesPerPacket int
 	VolumePercent   int
+	MaxVolumePercent int
 	AuthSetup       bool
 	RenderDelay     time.Duration
 	SinkLatency     time.Duration
@@ -44,6 +46,7 @@ func DefaultConfig() Config {
 		Channels:        DefaultChannels,
 		FramesPerPacket: DefaultFramesPerPacket,
 		VolumePercent:   DefaultVolumePercent,
+		MaxVolumePercent: DefaultMaxVolumePercent,
 		AuthSetup:       false,
 		RenderDelay:     DefaultRenderDelay,
 		SinkLatency:     DefaultSinkLatency,
@@ -74,6 +77,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.VolumePercent == 0 {
 		c.VolumePercent = d.VolumePercent
+	}
+	if c.MaxVolumePercent == 0 {
+		c.MaxVolumePercent = d.MaxVolumePercent
 	}
 	if c.RenderDelay == 0 {
 		c.RenderDelay = d.RenderDelay

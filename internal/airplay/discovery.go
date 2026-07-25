@@ -25,21 +25,53 @@ func Scan(ctx context.Context, timeout time.Duration, mode string) ([]mdns.Servi
 	return browser.Browse(ctx, "_airplay._tcp.local.", "_raop._tcp.local.")
 }
 
+func CleanDeviceName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.TrimSuffix(name, ".")
+	suffixes := []string{
+		"._airplay._tcp.local",
+		"._raop._tcp.local",
+		"._airplay._tcp",
+		"._raop._tcp",
+		".local",
+	}
+	for _, suffix := range suffixes {
+		if strings.HasSuffix(strings.ToLower(name), suffix) {
+			name = name[:len(name)-len(suffix)]
+			break
+		}
+	}
+	if idx := strings.Index(name, "@"); idx >= 0 {
+		name = name[idx+1:]
+	}
+	return strings.TrimSpace(name)
+}
+
 func Resolve(ctx context.Context, opts DiscoveryOptions) (Device, error) {
 	if opts.Host != "" && opts.Port != 0 {
-		return Device{Name: opts.Name, Host: opts.Host, Port: opts.Port}, nil
+		return Device{Name: CleanDeviceName(opts.Name), Host: opts.Host, Port: opts.Port}, nil
 	}
 	services, err := Scan(ctx, opts.Timeout, opts.Mode)
 	if err != nil {
 		return Device{}, err
 	}
-	name := strings.ToLower(opts.Name)
+	reqName := strings.TrimSpace(opts.Name)
+	reqClean := strings.ToLower(CleanDeviceName(opts.Name))
+
 	var fallback *mdns.Service
 	for i := range services {
 		svc := services[i]
-		matchesName := name == "" ||
-			strings.Contains(strings.ToLower(svc.Instance), name) ||
-			strings.Contains(strings.ToLower(svc.Host), name)
+		svcClean := strings.ToLower(CleanDeviceName(svc.Instance))
+		svcRaw := strings.ToLower(svc.Instance)
+		svcHost := strings.ToLower(svc.Host)
+
+		matchesName := reqClean == "" ||
+			svcClean == reqClean ||
+			strings.Contains(svcClean, reqClean) ||
+			strings.Contains(reqClean, svcClean) ||
+			(reqName != "" && strings.Contains(svcRaw, strings.ToLower(reqName))) ||
+			(reqName != "" && strings.Contains(svcHost, strings.ToLower(reqName)))
+
 		if isRAOP(svc) && fallback == nil && matchesName {
 			fallback = &services[i]
 		}
@@ -47,15 +79,17 @@ func Resolve(ctx context.Context, opts DiscoveryOptions) (Device, error) {
 			continue
 		}
 		if device, ok := serviceToDevice(svc); ok {
+			device.Name = CleanDeviceName(svc.Instance)
 			return device, nil
 		}
 	}
 	if fallback != nil {
 		if device, ok := serviceToDevice(*fallback); ok {
+			device.Name = CleanDeviceName(fallback.Instance)
 			return device, nil
 		}
 	}
-	return Device{}, fmt.Errorf("airplay: no resolved _airplay._tcp service found for %q", opts.Name)
+	return Device{}, fmt.Errorf("airplay: no resolved service found for %q", opts.Name)
 }
 
 func serviceToDevice(svc mdns.Service) (Device, bool) {

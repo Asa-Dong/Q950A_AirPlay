@@ -69,7 +69,7 @@ install -dm755 "${EXTENSION_DST}"
 install -m644 "${EXTENSION_SRC}/extension.js" "${EXTENSION_DST}/extension.js"
 install -m644 "${EXTENSION_SRC}/metadata.json" "${EXTENSION_DST}/metadata.json"
 
-info "reloading and starting user service"
+info "enabling and starting user service"
 systemctl --user stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
 systemctl --user daemon-reload
 systemctl --user enable --now "${SERVICE_NAME}"
